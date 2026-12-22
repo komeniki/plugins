@@ -1,0 +1,28 @@
+[package]
+name    = "soundboard-mic-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Built on its own: the plugins around it are wasm, this runs inside Discord.
+[workspace]
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+phoenix-hook   = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+symphonia      = { default-features = false, features = [ "mp3", "ogg", "pcm", "vorbis", "wav" ], version = "0.6.1" }
+symphonia-opus = "0.1.3"
+
+# `file` reads Discord's voice library from disk for the locator check in `src/locate.rs`.
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
+phoenix-sigs = { features = [ "file" ], git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+
+[profile.release]
+codegen-units = 1
+lto           = true
+opt-level     = 3
+strip         = true
+# The exported functions catch panics at the FFI boundary.
+panic = "unwind"
