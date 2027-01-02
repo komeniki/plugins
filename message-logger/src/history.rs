@@ -316,6 +316,7 @@ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
       }
       row.deleted_at = entry.deleted_at.or(row.deleted_at);
       row.silent_at = entry.silent_at.or(row.silent_at);
+      row.pinged |= entry.pinged;
       *entry = row;
       state.checked.insert(id);
       true
