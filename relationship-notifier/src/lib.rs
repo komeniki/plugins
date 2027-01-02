@@ -137,6 +137,9 @@ struct State {
    people:       HashMap<String, Person>,
    servers:      HashMap<String, String>,
    groups:       HashMap<String, String>,
+   /// The name of every server seen, in any signed-in account, kept after a
+   /// removal so its banner can show it.
+   server_names: HashMap<String, String>,
    /// Avatars and icons by `user:`, `server:` or `group:` and the id, kept
    /// after a removal so its banner can show the picture.
    pictures:     HashMap<String, String>,
@@ -154,10 +157,12 @@ thread_local! {
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
+   Ready,
    RelationshipAdd,
    RelationshipUpdate,
    RelationshipRemove,
    GuildCreate,
+   GuildUpdate,
    GuildDelete,
    ChannelRecipientRemove,
    ChannelDelete,
@@ -226,6 +231,39 @@ fn picture_url(target: &str, id: &str, hash: Option<&str>) -> Option<String> {
       _ => return None,
    };
    Some(format!("https://cdn.discordapp.com/{path}"))
+}
+
+/// Keeps the name and icon a gateway event gives a server, and answers its id.
+/// READY carries every server before Discord writes them to its cache, and no
+/// other event names the ones joined while it was closed.
+fn learn_server(server: &Value) -> Option<String> {
+   let id = string_id(server, "id")?;
+   let field = |key: &str| {
+      server
+         .get("properties")
+         .and_then(|props| props.get(key))
+         .or_else(|| server.get(key))
+   };
+   STATE.with_borrow_mut(|state| {
+      if let Some(name) = field("name").and_then(|name| name.text()) {
+         state.server_names.insert(id.clone(), name);
+      }
+      if let Some(icon) = field("icon") {
+         let key = format!("server:{id}");
+         match picture_url("server", &id, icon.text().as_deref()) {
+            Some(url) => state.pictures.insert(key, url),
+            None => state.pictures.remove(&key),
+         };
+      }
+   });
+   Some(id)
+}
+
+fn server_name(id: &str) -> String {
+   STATE
+      .with_borrow(|state| state.server_names.get(id).cloned())
+      .or_else(|| saved_name("servers", id))
+      .unwrap_or_else(|| format!("server {id}"))
 }
 
 fn user_name(user: &Value, id: &str) -> String {
@@ -328,7 +366,14 @@ async fn load_cache() -> Result<(), String> {
       if let Some(url) = picture_url("server", &id, icon.as_deref()) {
          pictures.insert(format!("server:{id}"), url);
       }
-      servers.insert(id.clone(), name.unwrap_or_else(|| format!("server {id}")));
+      if let Some(name) = name {
+         // An event's name is newer than the cache's.
+         STATE.with_borrow_mut(|state| {
+            state.server_names.entry(id.clone()).or_insert(name);
+         });
+      }
+      let name = server_name(&id);
+      servers.insert(id, name);
    }
 
    let groups_rows = sql(
@@ -823,7 +868,7 @@ struct RelationshipNotifier;
    tags: Hook,
    grants: [gateway, discord_read, discord_write],
    description: "Notifies you when you lose a friend, a friend request, a server or a group",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "acasamit",
    min_sunbird: "0.6.3",
 )]
@@ -835,10 +880,12 @@ impl Plugin for RelationshipNotifier {
          author:  None,
       };
       let hooks = vec![
+         subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
          subscribe(Hook::RelationshipAdd.into(), Event::RelationshipAdd.name(), all)?,
          subscribe(Hook::RelationshipUpdate.into(), Event::RelationshipUpdate.name(), all)?,
          subscribe(Hook::RelationshipRemove.into(), Event::RelationshipRemove.name(), all)?,
          subscribe(Hook::GuildCreate.into(), Event::GuildCreate.name(), all)?,
+         subscribe(Hook::GuildUpdate.into(), "GUILD_UPDATE", all)?,
          subscribe(Hook::GuildDelete.into(), Event::GuildDelete.name(), all)?,
          subscribe(
             Hook::ChannelRecipientRemove.into(),
@@ -1000,31 +1047,15 @@ impl Plugin for RelationshipNotifier {
             }
          },
          Hook::GuildCreate => {
-            let Some(id) = string_id(&json, "id") else {
+            let Some(id) = learn_server(&json) else {
                return;
             };
-            let name = json
-               .get("properties")
-               .and_then(|props| props.get("name"))
-               .or_else(|| json.get("name"))
-               .and_then(|text| text.text())
-               .or_else(|| STATE.with_borrow(|state| state.servers.get(&id).cloned()))
-               .unwrap_or_else(|| format!("server {id}"));
-            let icon = json
-               .get("properties")
-               .and_then(|props| props.get("icon"))
-               .or_else(|| json.get("icon"));
-            STATE.with_borrow_mut(|state| {
-               let key = format!("server:{id}");
-               if let Some(icon) = icon {
-                  match picture_url("server", &id, icon.text().as_deref()) {
-                     Some(url) => state.pictures.insert(key, url),
-                     None => state.pictures.remove(&key),
-                  };
-               }
-               state.servers.insert(id, name);
-            });
+            let name = server_name(&id);
+            STATE.with_borrow_mut(|state| state.servers.insert(id, name));
             save_snapshot();
+         },
+         Hook::GuildUpdate => {
+            learn_server(&json);
          },
          Hook::GuildDelete => {
             let Some(id) = string_id(&json, "id") else {
@@ -1033,10 +1064,7 @@ impl Plugin for RelationshipNotifier {
             if json.get("unavailable").and_then(|v| v.boolean()) == Some(true) {
                return;
             }
-            let name = STATE
-               .with_borrow(|state| state.servers.get(&id).cloned())
-               .or_else(|| saved_name("servers", &id))
-               .unwrap_or_else(|| format!("server {id}"));
+            let name = server_name(&id);
             STATE.with_borrow_mut(|state| {
                state.servers.remove(&id);
             });
@@ -1090,6 +1118,11 @@ impl Plugin for RelationshipNotifier {
             let removed = STATE.with_borrow_mut(|state| state.groups.remove(&id));
             if removed.is_some() {
                save_snapshot();
+            }
+         },
+         Hook::Ready => {
+            for server in json.get("guilds").iter().flat_map(|guilds| guilds.items()) {
+               learn_server(&server);
             }
          },
          Hook::ReadySupplemental => {
